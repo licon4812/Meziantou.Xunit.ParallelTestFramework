@@ -7,18 +7,29 @@ namespace Meziantou.Xunit;
 
 public class ParallelTestClassRunner : XunitTestClassRunner
 {
-    public ParallelTestClassRunner(ITestClass testClass, IReflectionTypeInfo @class, IEnumerable<IXunitTestCase> testCases, IMessageSink diagnosticMessageSink, IMessageBus messageBus, ITestCaseOrderer testCaseOrderer, ExceptionAggregator aggregator, CancellationTokenSource cancellationTokenSource, IDictionary<Type, object> collectionFixtureMappings)
-        : base(testClass, @class, testCases, diagnosticMessageSink, messageBus, testCaseOrderer, aggregator, cancellationTokenSource, collectionFixtureMappings)
+    private static SemaphoreSlim _semaphore = null!;
+
+    public ParallelTestClassRunner(ITestClass testClass, IReflectionTypeInfo @class,
+        IEnumerable<IXunitTestCase> testCases, IMessageSink diagnosticMessageSink, IMessageBus messageBus,
+        ITestCaseOrderer testCaseOrderer, ExceptionAggregator aggregator,
+        CancellationTokenSource cancellationTokenSource, IDictionary<Type, object> collectionFixtureMappings,
+        ITestFrameworkExecutionOptions executionOptions)
+        : base(testClass, @class, testCases, diagnosticMessageSink, messageBus, testCaseOrderer, aggregator,
+            cancellationTokenSource, collectionFixtureMappings)
     {
+        // make sure you pass executionOptions additionally from xunit assembly class
+        _semaphore = new(executionOptions.MaxParallelThreadsOrDefault());
     }
 
     // This method has been slightly modified from the original implementation to run tests in parallel
     // https://github.com/xunit/xunit/blob/2.4.2/src/xunit.execution/Sdk/Frameworks/Runners/TestClassRunner.cs#L194-L219
     protected override async Task<RunSummary> RunTestMethodsAsync()
     {
-        var disableParallelizationAttribute = TestClass.Class.GetCustomAttributes(typeof(DisableParallelizationAttribute)).Any();
+        var disableParallelizationAttribute =
+            TestClass.Class.GetCustomAttributes(typeof(DisableParallelizationAttribute)).Any();
 
-        var disableParallelizationOnCustomCollection = TestClass.Class.GetCustomAttributes(typeof(CollectionAttribute)).Any() 
+        var disableParallelizationOnCustomCollection =
+            TestClass.Class.GetCustomAttributes(typeof(CollectionAttribute)).Any()
             && !TestClass.Class.GetCustomAttributes(typeof(EnableParallelizationAttribute)).Any();
 
         var disableParallelization = disableParallelizationAttribute || disableParallelizationOnCustomCollection;
@@ -35,13 +46,17 @@ public class ParallelTestClassRunner : XunitTestClassRunner
         catch (Exception ex)
         {
             var innerEx = Unwrap(ex);
-            DiagnosticMessageSink.OnMessage(new DiagnosticMessage($"Test case orderer '{TestCaseOrderer.GetType().FullName}' threw '{innerEx.GetType().FullName}' during ordering: {innerEx.Message}{Environment.NewLine}{innerEx.StackTrace}"));
+            DiagnosticMessageSink.OnMessage(new DiagnosticMessage(
+                $"Test case orderer '{TestCaseOrderer.GetType().FullName}' threw '{innerEx.GetType().FullName}' during ordering: {innerEx.Message}{Environment.NewLine}{innerEx.StackTrace}"));
             orderedTestCases = TestCases.ToList();
         }
 
         var constructorArguments = CreateTestClassConstructorArguments();
         var methodGroups = orderedTestCases.GroupBy(tc => tc.TestMethod, TestMethodComparer.Instance);
-        var methodTasks = methodGroups.Select(m => RunTestMethodAsync(m.Key, (IReflectionMethodInfo)m.Key.Method, m, constructorArguments));
+
+        var methodTasks = methodGroups.Select(m =>
+            RunTestMethodAsync(m.Key, (IReflectionMethodInfo)m.Key.Method, m, constructorArguments));
+
         var methodSummaries = await Task.WhenAll(methodTasks).ConfigureAwait(false);
 
         foreach (var methodSummary in methodSummaries)
@@ -52,14 +67,37 @@ public class ParallelTestClassRunner : XunitTestClassRunner
         return summary;
     }
 
-    protected override Task<RunSummary> RunTestMethodAsync(ITestMethod testMethod, IReflectionMethodInfo method, IEnumerable<IXunitTestCase> testCases, object[] constructorArguments)
-        => new ParallelTestMethodRunner(testMethod, Class, method, testCases, DiagnosticMessageSink, MessageBus, new ExceptionAggregator(Aggregator), CancellationTokenSource, constructorArguments).RunAsync();
+    protected override async Task<RunSummary> RunTestMethodAsync(ITestMethod testMethod, IReflectionMethodInfo method,
+        IEnumerable<IXunitTestCase> testCases, object[] constructorArguments)
+    {
+        await _semaphore.WaitAsync(CancellationTokenSource.Token).ConfigureAwait(false);
+
+        try
+        {
+            var summary = await new ParallelTestMethodRunner(
+                testMethod,
+                Class,
+                method,
+                testCases,
+                DiagnosticMessageSink,
+                MessageBus,
+                new ExceptionAggregator(Aggregator),
+                CancellationTokenSource,
+                constructorArguments).RunAsync();
+
+            return summary;
+        }
+        finally
+        {
+            _semaphore.Release();
+        }
+    }
 
     private static Exception Unwrap(Exception ex)
     {
         while (true)
         {
-            if (ex is not TargetInvocationException tiex || tiex.InnerException is null)
+            if (ex is not TargetInvocationException tiex || tiex.InnerException == null)
                 return ex;
 
             ex = tiex.InnerException;
