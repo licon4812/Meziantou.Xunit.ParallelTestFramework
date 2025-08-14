@@ -7,7 +7,9 @@ namespace Meziantou.Xunit;
 
 public class ParallelTestClassRunner : XunitTestClassRunner
 {
-    private static SemaphoreSlim _semaphore = null!;
+    private static SemaphoreSlim? _semaphore;
+    private static int _maxParallelThreads;
+    private static string _parallelAlgorithm = "conservative";
 
     public ParallelTestClassRunner(ITestClass testClass, IReflectionTypeInfo @class,
         IEnumerable<IXunitTestCase> testCases, IMessageSink diagnosticMessageSink, IMessageBus messageBus,
@@ -17,8 +19,25 @@ public class ParallelTestClassRunner : XunitTestClassRunner
         : base(testClass, @class, testCases, diagnosticMessageSink, messageBus, testCaseOrderer, aggregator,
             cancellationTokenSource, collectionFixtureMappings)
     {
-        // make sure you pass executionOptions additionally from xunit assembly class
-        _semaphore = new(executionOptions.MaxParallelThreadsOrDefault());
+        _maxParallelThreads = executionOptions.MaxParallelThreadsOrDefault();
+        var algorithmObj = executionOptions.GetValue<string>("parallelAlgorithm");
+        if (!string.IsNullOrEmpty(algorithmObj))
+        {
+            var alg = algorithmObj.ToLowerInvariant();
+            if (alg == "aggressive" || alg == "conservative")
+                _parallelAlgorithm = alg;
+            else
+                _parallelAlgorithm = "conservative";
+        }
+        else
+        {
+            _parallelAlgorithm = "conservative";
+        }
+        if (_parallelAlgorithm == "conservative")
+        {
+            _semaphore = new SemaphoreSlim(_maxParallelThreads);
+        }
+        // For 'aggressive', no semaphore is needed
     }
 
     // This method has been slightly modified from the original implementation to run tests in parallel
@@ -57,40 +76,63 @@ public class ParallelTestClassRunner : XunitTestClassRunner
         var methodTasks = methodGroups.Select(m =>
             RunTestMethodAsync(m.Key, (IReflectionMethodInfo)m.Key.Method, m, constructorArguments));
 
-        var methodSummaries = await Task.WhenAll(methodTasks).ConfigureAwait(false);
-
-        foreach (var methodSummary in methodSummaries)
+        Task<RunSummary>[] runningTasks;
+        if (_parallelAlgorithm == "conservative")
         {
-            summary.Aggregate(methodSummary);
+            runningTasks = methodTasks.Select(async t => {
+                await _semaphore!.WaitAsync(CancellationTokenSource.Token).ConfigureAwait(false);
+                try { return await t.ConfigureAwait(false); }
+                finally { _semaphore.Release(); }
+            }).ToArray();
+            var methodSummaries = await Task.WhenAll(runningTasks).ConfigureAwait(false);
+            foreach (var methodSummary in methodSummaries)
+            {
+                summary.Aggregate(methodSummary);
+            }
+            return summary;
         }
-
-        return summary;
+        else if (_parallelAlgorithm == "aggressive")
+        {
+            // Aggressive: start all tasks immediately, let the framework's SynchronizationContext or thread pool handle concurrency
+            var methodSummaries = await Task.WhenAll(methodTasks).ConfigureAwait(false);
+            foreach (var methodSummary in methodSummaries)
+            {
+                summary.Aggregate(methodSummary);
+            }
+            return summary;
+        }
+        else
+        {
+            // Fallback to conservative
+            runningTasks = methodTasks.Select(async t => {
+                await _semaphore!.WaitAsync(CancellationTokenSource.Token).ConfigureAwait(false);
+                try { return await t.ConfigureAwait(false); }
+                finally { _semaphore.Release(); }
+            }).ToArray();
+            var methodSummaries = await Task.WhenAll(runningTasks).ConfigureAwait(false);
+            foreach (var methodSummary in methodSummaries)
+            {
+                summary.Aggregate(methodSummary);
+            }
+            return summary;
+        }
     }
 
     protected override async Task<RunSummary> RunTestMethodAsync(ITestMethod testMethod, IReflectionMethodInfo method,
         IEnumerable<IXunitTestCase> testCases, object[] constructorArguments)
     {
-        await _semaphore.WaitAsync(CancellationTokenSource.Token).ConfigureAwait(false);
+        var summary = await new ParallelTestMethodRunner(
+            testMethod,
+            Class,
+            method,
+            testCases,
+            DiagnosticMessageSink,
+            MessageBus,
+            new ExceptionAggregator(Aggregator),
+            CancellationTokenSource,
+            constructorArguments).RunAsync();
 
-        try
-        {
-            var summary = await new ParallelTestMethodRunner(
-                testMethod,
-                Class,
-                method,
-                testCases,
-                DiagnosticMessageSink,
-                MessageBus,
-                new ExceptionAggregator(Aggregator),
-                CancellationTokenSource,
-                constructorArguments).RunAsync();
-
-            return summary;
-        }
-        finally
-        {
-            _semaphore.Release();
-        }
+        return summary;
     }
 
     private static Exception Unwrap(Exception ex)
