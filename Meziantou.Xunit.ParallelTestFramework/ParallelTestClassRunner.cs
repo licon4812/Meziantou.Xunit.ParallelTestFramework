@@ -33,15 +33,9 @@ public class ParallelTestClassRunner : XunitTestClassRunner
         {
             _parallelAlgorithm = "conservative";
         }
-        if (_parallelAlgorithm == "conservative")
-        {
-            _semaphore = new SemaphoreSlim(_maxParallelThreads);
-        }
-        // For 'aggressive', no semaphore is needed
+        _semaphore = new SemaphoreSlim(_maxParallelThreads);
     }
 
-    // This method has been slightly modified from the original implementation to run tests in parallel
-    // https://github.com/xunit/xunit/blob/2.4.2/src/xunit.execution/Sdk/Frameworks/Runners/TestClassRunner.cs#L194-L219
     protected override async Task<RunSummary> RunTestMethodsAsync()
     {
         var disableParallelizationAttribute =
@@ -72,30 +66,47 @@ public class ParallelTestClassRunner : XunitTestClassRunner
 
         var constructorArguments = CreateTestClassConstructorArguments();
         var methodGroups = orderedTestCases.GroupBy(tc => tc.TestMethod, TestMethodComparer.Instance);
-
         var methodTasks = methodGroups.Select(m =>
-            RunTestMethodAsync(m.Key, (IReflectionMethodInfo)m.Key.Method, m, constructorArguments));
+            RunTestMethodAsync(m.Key, (IReflectionMethodInfo)m.Key.Method, m, constructorArguments)).ToList();
 
-        Task<RunSummary>[] runningTasks;
-        if (_parallelAlgorithm == "conservative")
+        if (_parallelAlgorithm == "aggressive")
         {
-            runningTasks = methodTasks.Select(async t => {
+            // Aggressive: Start all tasks, but only allow maxParallelThreads to run at a time
+            var running = new List<Task<RunSummary>>();
+            var results = new List<RunSummary>();
+            foreach (var task in methodTasks)
+            {
                 await _semaphore!.WaitAsync(CancellationTokenSource.Token).ConfigureAwait(false);
-                try { return await t.ConfigureAwait(false); }
-                finally { _semaphore.Release(); }
-            }).ToArray();
-            var methodSummaries = await Task.WhenAll(runningTasks).ConfigureAwait(false);
-            foreach (var methodSummary in methodSummaries)
+                var runningTask = task.ContinueWith(async t => {
+                    try { return await t.ConfigureAwait(false); }
+                    finally { _semaphore.Release(); }
+                }, CancellationTokenSource.Token).Unwrap();
+                running.Add(runningTask);
+                if (running.Count >= _maxParallelThreads)
+                {
+                    var finished = await Task.WhenAny(running).ConfigureAwait(false);
+                    results.Add(await finished.ConfigureAwait(false));
+                    running.Remove(finished);
+                }
+            }
+            results.AddRange(await Task.WhenAll(running).ConfigureAwait(false));
+            foreach (var methodSummary in results)
             {
                 summary.Aggregate(methodSummary);
             }
             return summary;
         }
-        else if (_parallelAlgorithm == "aggressive")
+        else if (_parallelAlgorithm == "conservative")
         {
-            // Aggressive: start all tasks immediately, let the framework's SynchronizationContext or thread pool handle concurrency
-            var methodSummaries = await Task.WhenAll(methodTasks).ConfigureAwait(false);
-            foreach (var methodSummary in methodSummaries)
+            // Conservative: Only start maxParallelThreads at a time, wait for all to finish before starting next batch
+            var results = new List<RunSummary>();
+            for (int i = 0; i < methodTasks.Count; i += _maxParallelThreads)
+            {
+                var batch = methodTasks.Skip(i).Take(_maxParallelThreads).ToList();
+                var batchResults = await Task.WhenAll(batch).ConfigureAwait(false);
+                results.AddRange(batchResults);
+            }
+            foreach (var methodSummary in results)
             {
                 summary.Aggregate(methodSummary);
             }
@@ -104,13 +115,14 @@ public class ParallelTestClassRunner : XunitTestClassRunner
         else
         {
             // Fallback to conservative
-            runningTasks = methodTasks.Select(async t => {
-                await _semaphore!.WaitAsync(CancellationTokenSource.Token).ConfigureAwait(false);
-                try { return await t.ConfigureAwait(false); }
-                finally { _semaphore.Release(); }
-            }).ToArray();
-            var methodSummaries = await Task.WhenAll(runningTasks).ConfigureAwait(false);
-            foreach (var methodSummary in methodSummaries)
+            var results = new List<RunSummary>();
+            for (int i = 0; i < methodTasks.Count; i += _maxParallelThreads)
+            {
+                var batch = methodTasks.Skip(i).Take(_maxParallelThreads).ToList();
+                var batchResults = await Task.WhenAll(batch).ConfigureAwait(false);
+                results.AddRange(batchResults);
+            }
+            foreach (var methodSummary in results)
             {
                 summary.Aggregate(methodSummary);
             }
